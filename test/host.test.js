@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -32,7 +32,7 @@ function snapshot(id) {
   }
 }
 
-function makeHarness({ getter = true, tools = false, config, listHeaders = false, snapshots = [snapshot(SESSION_ID)], schedule } = {}) {
+function makeHarness({ getter = true, tools = false, config, listHeaders = false, noLocate = false, snapshots = [snapshot(SESSION_ID)], schedule, delay = {} } = {}) {
   const routes = new Map()
   const listeners = new Map()
   const archived = new Set([SESSION_ID, GHOST_ID])
@@ -40,6 +40,10 @@ function makeHarness({ getter = true, tools = false, config, listHeaders = false
   const registeredTools = new Map()
   const archiveCalls = []
   const events = []
+  // Which host calls one route made, and how their async work interleaved.
+  const calls = { list: 0, listSessions: 0, locate: 0, stat: 0, titles: 0 }
+  const titleIds = []
+  const timeline = []
 
   const scheduleProxy = schedule === undefined ? undefined : {
     async catalog() {
@@ -58,8 +62,31 @@ function makeHarness({ getter = true, tools = false, config, listHeaders = false
     sessionIds: [SESSION_ID],
   }
 
+  // Persistence double: `locate` is the synchronous path computation the real
+  // JSONL backend exposes, so a route can describe a log without `list()`.
+  const sessionPersistence = {
+    list() {
+      calls.list += 1
+      return listHeaders ? [header(SESSION_ID)] : snapshots
+    },
+    locate(meta) {
+      calls.locate += 1
+      const found = snapshots.find(item => (item.header?.id ?? item.id) === meta.id)
+      return found?.location ?? { kind: 'file', path: `/tmp/${meta.id}.jsonl` }
+    },
+    async stat(id) {
+      calls.stat += 1
+      timeline.push('start:stat')
+      await pause(delay.stat)
+      timeline.push('end:stat')
+      return id === SESSION_ID ? snapshot(id) : undefined
+    },
+  }
+  if (noLocate) delete sessionPersistence.locate
+
   const ctx = {
     logger: { warn() {} },
+
     effect(fn) {
       const cleanup = fn()
       return typeof cleanup === 'function' ? cleanup : () => {}
@@ -125,6 +152,7 @@ function makeHarness({ getter = true, tools = false, config, listHeaders = false
     },
     sessionQuery: {
       listSessions() {
+        calls.listSessions += 1
         return [{
           header: header(SESSION_ID),
           live: false,
@@ -137,7 +165,12 @@ function makeHarness({ getter = true, tools = false, config, listHeaders = false
           formatStatus: 'ok',
         }]
       },
-      readTitleSnapshots(ids) {
+      async readTitleSnapshots(ids) {
+        calls.titles += 1
+        titleIds.push(ids.map(String))
+        timeline.push('start:titles')
+        await pause(delay.titles)
+        timeline.push('end:titles')
         return ids.map(sessionId => sessionId === SESSION_ID
           ? {
               sessionId,
@@ -189,18 +222,7 @@ function makeHarness({ getter = true, tools = false, config, listHeaders = false
         }
       },
     },
-    sessionPersistence: {
-      list() {
-        return listHeaders ? [header(SESSION_ID)] : snapshots
-      },
-      locate(meta) {
-        const found = snapshots.find(item => (item.header?.id ?? item.id) === meta.id)
-        return found?.location ?? { kind: 'file', path: `/tmp/${meta.id}.jsonl` }
-      },
-      stat(id) {
-        return id === SESSION_ID ? snapshot(id) : undefined
-      },
-    },
+    sessionPersistence,
     storageDomain: undefined,
     tools: tools
       ? {
@@ -231,7 +253,15 @@ function makeHarness({ getter = true, tools = false, config, listHeaders = false
     registeredTools,
     archiveCalls,
     events,
+    calls,
+    titleIds,
+    timeline,
   }
+}
+
+/** Sleep for a double's configured latency, if any. */
+async function pause(ms) {
+  if (typeof ms === 'number' && ms > 0) await new Promise(resolve => setTimeout(resolve, ms))
 }
 
 async function withHome(run) {
@@ -310,7 +340,7 @@ test('registers every POST route', () => {
 
 test('list joins archive set, title, size, workspace, and metadata', async () => {
   await withHome(async () => {
-    const { routes } = makeHarness()
+    const { routes, calls } = makeHarness()
     const response = await post(routes, 'list', {})
     assert.equal(response.status, 200)
     const body = await response.json()
@@ -320,17 +350,123 @@ test('list joins archive set, title, size, workspace, and metadata', async () =>
     assert.equal(item.title, 'Archived design notes')
     assert.equal(item.workspaceId, 'workspace-1')
     assert.equal(item.sizeBytes, 2048)
-    assert.equal(item.eventCount, 12)
+    // Real JSONL snapshots carry no event count, and the view no longer pays a
+    // full persistence scan just to fill this optional column.
+    assert.equal(item.eventCount, null)
     assert.equal(item.ghost, false)
     const ghost = body.items.find(entry => entry.sessionId === GHOST_ID)
     assert.equal(ghost.ghost, true)
     assert.equal(body.summary.count, 2)
     assert.equal(body.summary.totalSize, 2048)
+    assert.equal(calls.list, 0, 'a backend with locate needs no list() scan')
+    assert.equal(calls.listSessions, 1)
+    assert.equal(calls.titles, 1)
+    // Both located paths miss (they are not on disk), so each archived id asks
+    // the backend once: the located path is not authoritative for old files.
+    assert.equal(calls.stat, 2)
+  })
+})
+
+test('list reuses a cached title while the log is unchanged', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dkam-title-cache-'))
+  try {
+    const path = join(dir, 'session.jsonl')
+    await writeFile(path, `${JSON.stringify(header(SESSION_ID))}\n`)
+    await withHome(async home => {
+      const { routes, titleIds } = makeHarness({
+        snapshots: [{ ...snapshot(SESSION_ID), location: { kind: 'file', path } }],
+      })
+
+      const first = await (await post(routes, 'list', {})).json()
+      assert.equal(first.items.find(item => item.sessionId === SESSION_ID).title, 'Archived design notes')
+      assert.ok(titleIds.at(-1).includes(SESSION_ID), 'the first view folds the title')
+
+      const second = await (await post(routes, 'list', {})).json()
+      assert.equal(second.items.find(item => item.sessionId === SESSION_ID).title, 'Archived design notes')
+      assert.ok(!titleIds.at(-1).includes(SESSION_ID), 'an unchanged log is not folded again')
+
+      // The accelerator is a plain document beside the metadata store.
+      const stored = JSON.parse(await readFile(join(home, 'archive-manager', 'titles.json'), 'utf8'))
+      assert.equal(stored.version, 1)
+      assert.equal(stored.titles[SESSION_ID].title, 'Archived design notes')
+      assert.equal(stored.titles[SESSION_ID].path, path)
+
+      // A changed log invalidates its cached title.
+      await appendFile(path, '{"seq":2}\n')
+      const later = new Date(Date.now() + 5_000)
+      await utimes(path, later, later)
+      await (await post(routes, 'list', {})).json()
+      assert.ok(titleIds.at(-1).includes(SESSION_ID), 'a rewritten log is folded again')
+    })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('list loads cached titles from disk without folding them again', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dkam-title-load-'))
+  try {
+    const path = join(dir, 'session.jsonl')
+    await writeFile(path, `${JSON.stringify(header(SESSION_ID))}\n`)
+    const info = await stat(path)
+    await withHome(async home => {
+      const cacheDir = join(home, 'archive-manager')
+      await mkdir(cacheDir, { recursive: true })
+      await writeFile(join(cacheDir, 'titles.json'), JSON.stringify({
+        version: 1,
+        titles: {
+          [SESSION_ID]: {
+            path,
+            size: info.size,
+            mtimeMs: info.mtimeMs,
+            title: 'Title from an earlier Host run',
+            updatedAt: Date.now(),
+          },
+        },
+      }))
+      const { routes, titleIds } = makeHarness({
+        snapshots: [{ ...snapshot(SESSION_ID), location: { kind: 'file', path } }],
+      })
+      const body = await (await post(routes, 'list', {})).json()
+      assert.equal(body.items.find(item => item.sessionId === SESSION_ID).title, 'Title from an earlier Host run')
+      assert.ok(!titleIds.at(-1).includes(SESSION_ID))
+    })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('list keeps the persistence list as the fallback when locate is unavailable', async () => {
+  const { routes, calls } = makeHarness({ noLocate: true })
+  const body = await (await post(routes, 'list', {})).json()
+  const item = body.items.find(entry => entry.sessionId === SESSION_ID)
+  assert.equal(item.sizeBytes, 2048)
+  assert.equal(item.eventCount, 12)
+  assert.equal(calls.list, 1)
+  assert.equal(calls.stat, 1)
+})
+
+test('list overlaps the size pass with the title fold', async () => {
+  await withHome(async () => {
+    const { routes, archived, timeline } = makeHarness({
+      snapshots: [],
+      delay: { titles: 40, stat: 5 },
+    })
+    archived.add('session-extra-1')
+    archived.add('session-extra-2')
+    const response = await post(routes, 'list', {})
+    assert.equal(response.status, 200)
+    assert.equal((await response.json()).items.length, 4)
+    // Stats must already be running while the title fold is still in flight;
+    // previously the whole stat pass waited for every initial read to settle.
+    const firstStat = timeline.indexOf('start:stat')
+    assert.ok(firstStat !== -1, 'the size pass used the stat fallback')
+    assert.ok(timeline.indexOf('end:titles') > firstStat, timeline.join(','))
   })
 })
 
 test('list tolerates persistence backends that return bare headers', async () => {
-  const { routes } = makeHarness({ listHeaders: true })
+  const { routes } = makeHarness({ listHeaders: true, noLocate: true })
   const response = await post(routes, 'list', {})
   assert.equal(response.status, 200)
   const body = await response.json()

@@ -1,6 +1,6 @@
 {
   "name": "dk-dsh-archive-manager",
-  "version": "0.0.9",
+  "version": "0.0.10",
   "private": true,
   "type": "module",
   "description": "An archive center for DeepSeek Harness: browse, annotate, preview, restore, and export archived sessions",
@@ -29,7 +29,7 @@
     "dsh": ">=0.2.2-rc.1 <0.3.0"
   },
   "scripts": {
-    "check": "node --check index.js && node --check client.js && node --check src/model.js && node --check src/store.js && node --test test/*.test.js",
+    "check": "node --check index.js && node --check client.js && node --check src/model.js && node --check src/store.js && node --check bench/list.mjs && node --test test/*.test.js",
     "test": "node --test test/*.test.js"
   },
   "dsh": {
