@@ -114,6 +114,13 @@ syntax-checked by `npm run check`.
   the domain facility is unavailable, both use an atomically written JSON
   fallback under `$DSH_HOME/archive-manager/entries.json` (version 2, which still
   reads version 1).
+- The archive list starts the title fold and the size/activity stat pass
+  alongside the header reads instead of after them, and remembers each fold in
+  `$DSH_HOME/archive-manager/titles.json` keyed by the log's path, size and
+  mtime. A later open therefore skips reading unchanged logs; log size and
+  activity are still stat'ed fresh on every request. With
+  `sessionPersistence.locate`, the header list is the only corpus scan and
+  `sessionPersistence.list()` is skipped.
 - A `workspace/session-archived` listener records the archive time unless the
   batch route already wrote the user-sourced record. The built-in archive set
   remains the source of truth for membership; sidecar records only decorate it.
@@ -154,6 +161,9 @@ syntax-checked by `npm run check`.
   unknown; there is no historical timestamp in DSH.
 - Archive log size comes from the persistence snapshot when cheap, otherwise
   from `fs.stat(location.path)`. Attachments are separate and are not counted.
+- Titles are cached per log version; a rewrite that keeps both size and mtime
+  (a same-size truncation) can show the previous title until the log changes
+  again. Sizes and activity timestamps are never cached.
 - A ghost entry (id in the archive set, log file gone) can be listed and
   restored, but its preview is unavailable.
 - Batch export opens one browser download per zip; browsers may ask for

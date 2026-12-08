@@ -23,8 +23,9 @@
  * @module dk-dsh-archive-manager
  */
 
-import { stat } from 'node:fs/promises'
-import { basename } from 'node:path'
+import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { basename, dirname, join } from 'node:path'
 
 import {
   clipText,
@@ -348,18 +349,75 @@ async function handleList(ctx, storePromise, request) {
       return json({ ok: true, summary: summarizeList([]), items: [] })
     }
 
-    const [records, snapshots, workspaces, titleResults] = await Promise.all([
+    // Folding a title reads every archived log in full, so it is remembered
+    // between views and only the sessions without a cached title pay for their
+    // own fold. That fold starts first and runs beside the fact pass.
+    const titleCache = await loadTitleCache()
+    const uncached = ids.filter(sessionId => !titleCache.has(sessionId))
+    const earlyTitles = uncached.length === 0
+      ? Promise.resolve([])
+      : safeList(() => ctx.sessionQuery.readTitleSnapshots(uncached))
+    // A backend whose `locate` is synchronous derives the artifact path from
+    // the header, so the archive view needs no second full persistence scan.
+    // `list` stays the source for backends that only describe snapshots.
+    const canLocate = typeof ctx.sessionPersistence?.locate === 'function'
+    const [records, snapshots, workspaces] = await Promise.all([
       ctx.sessionQuery.listSessions(),
-      safeList(() => ctx.sessionPersistence.list()),
+      canLocate ? [] : safeList(() => ctx.sessionPersistence.list()),
       safeList(() => ctx.workspaceRegistry.list()),
-      safeList(async () => ctx.sessionQuery.readTitleSnapshots(ids)),
     ])
 
     const recordById = new Map(records.map(record => [String(record.header.id), record]))
     const snapshotById = snapshotMap(ctx, snapshots)
     const workspaceOf = makeWorkspaceLookup(workspaces, recordById)
-    const sizes = await mapLimit(ids, 8, sessionId => sizeInfo(snapshotById.get(sessionId)))
-    const titleOfSession = titleLookup(titleResults)
+    const knownById = new Map(ids.map(sessionId => [
+      sessionId,
+      snapshotById.get(sessionId) ?? locatedSnapshot(ctx, recordById.get(sessionId)?.header),
+    ]))
+    const [earlyResults, sizes] = await Promise.all([
+      earlyTitles,
+      archivedSizes(ctx, ids, knownById),
+    ])
+
+    // A cached title is valid only for the exact artifact it was folded from;
+    // anything else is refolded, so an edited log cannot show a stale title.
+    const titles = new Map()
+    const folded = titleLookup(earlyResults)
+    const stale = []
+    let cacheChanged = false
+    ids.forEach((sessionId, index) => {
+      const size = sizes[index]
+      const path = knownById.get(sessionId)?.location?.path
+      const cached = titleCache.get(sessionId)
+      if (cached !== undefined && matchesArtifact(cached, path, size)) {
+        titles.set(sessionId, cached.title)
+        return
+      }
+      if (cached === undefined) {
+        const title = folded(sessionId)
+        if (rememberTitle(titleCache, sessionId, path, size, title)) cacheChanged = true
+        titles.set(sessionId, title)
+        return
+      }
+      stale.push({ sessionId, path, size })
+    })
+    if (stale.length > 0) {
+      const lateResults = await safeList(() => ctx.sessionQuery.readTitleSnapshots(
+        stale.map(item => item.sessionId),
+      ))
+      const lateTitle = titleLookup(lateResults)
+      for (const item of stale) {
+        if (rememberTitle(titleCache, item.sessionId, item.path, item.size, lateTitle(item.sessionId))) {
+          cacheChanged = true
+        }
+        titles.set(item.sessionId, lateTitle(item.sessionId))
+      }
+    }
+    if (cacheChanged) {
+      pruneTitles(titleCache)
+      await saveTitleCache(ctx, titleCache)
+    }
+    const titleOfSession = sessionId => titles.get(sessionId) ?? null
 
     const items = ids.map((sessionId, index) => {
       const record = recordById.get(sessionId)
@@ -1462,6 +1520,241 @@ async function sizeInfo(snapshot) {
     } catch { /* a missing/expired log is shown without size */ }
   }
   return { sizeBytes, lastActivityAt }
+}
+
+/**
+ * Size/activity facts for every archived session, with one stat per distinct
+ * artifact path. Concurrency stays bounded like `mapLimit`, but each session
+ * starts as soon as its turn comes instead of after every input read settled.
+ * @param {import('@deepseek-ai/cordis').Context} ctx - Host context.
+ * @param {readonly string[]} ids - Archived session ids.
+ * @param {Map<string, object>} knownById - Snapshot or located header per id.
+ * @returns {Promise<{ sizeBytes: number | null, lastActivityAt: number | null }[]>} Facts in id order.
+ */
+async function archivedSizes(ctx, ids, knownById) {
+  const shared = new Map()
+  return mapLimit(ids, 8, sessionId => sizeFacts(ctx, sessionId, knownById.get(sessionId), shared))
+}
+
+/**
+ * Size/activity facts for one archived session. The located artifact path is
+ * preferred because `locate` is synchronous and needs no corpus scan; a session
+ * whose current-generation path is missing (an older format generation) asks
+ * `stat` for the authoritative snapshot exactly once.
+ * @param {import('@deepseek-ai/cordis').Context} ctx - Host context.
+ * @param {string} sessionId - Session id.
+ * @param {object | undefined} known - Snapshot, or a header with its located path.
+ * @param {Map<string, Promise<{ size: number, mtimeMs: number } | undefined>>} shared - Per-request stat dedupe.
+ * @returns {Promise<{ sizeBytes: number | null, lastActivityAt: number | null }>} Facts.
+ */
+async function sizeFacts(ctx, sessionId, known, shared) {
+  const info = await artifactStat(known?.location?.path, shared)
+  if (info !== undefined) {
+    return {
+      sizeBytes: Number.isFinite(known?.sizeBytes) ? known.sizeBytes : info.size,
+      lastActivityAt: info.mtimeMs,
+    }
+  }
+  // A located path misses when the artifact lives in an older format generation
+  // (or outside the filesystem); a listed snapshot already carries its size.
+  if (Number.isFinite(known?.sizeBytes)) return { sizeBytes: known.sizeBytes, lastActivityAt: null }
+  const current = await safeValue(() => ctx.sessionPersistence?.stat?.(sessionId))
+  const currentInfo = await artifactStat(current?.location?.path, shared)
+  if (currentInfo !== undefined) {
+    return {
+      sizeBytes: Number.isFinite(current?.sizeBytes) ? current.sizeBytes : currentInfo.size,
+      lastActivityAt: currentInfo.mtimeMs,
+    }
+  }
+  return {
+    sizeBytes: Number.isFinite(current?.sizeBytes) ? current.sizeBytes : null,
+    lastActivityAt: null,
+  }
+}
+
+/**
+ * Snapshot-shaped facts derived from one header without any filesystem scan.
+ * @param {import('@deepseek-ai/cordis').Context} ctx - Host context.
+ * @param {object | undefined} header - Session header.
+ * @returns {object | undefined} `{ header, location }` when a path is known.
+ */
+function locatedSnapshot(ctx, header) {
+  if (header === undefined || header === null) return undefined
+  let location
+  try {
+    location = ctx.sessionPersistence?.locate?.(header)
+  } catch {
+    location = undefined
+  }
+  if (typeof location?.path === 'string' && location.path.length > 0) return { header, location }
+  return { header }
+}
+
+/**
+ * Stat one artifact path, deduped within a request so two ids pointing at the
+ * same log stat it once.
+ * @param {unknown} path - Artifact path.
+ * @param {Map<string, Promise<{ size: number, mtimeMs: number } | undefined>>} shared - Per-request dedupe.
+ * @returns {Promise<{ size: number, mtimeMs: number } | undefined>} Facts, or undefined when absent.
+ */
+async function artifactStat(path, shared) {
+  if (typeof path !== 'string' || path.length === 0) return undefined
+  let pending = shared.get(path)
+  if (pending === undefined) {
+    pending = statFacts(path)
+    shared.set(path, pending)
+  }
+  return pending
+}
+
+/**
+ * `stat` one path into the facts the view shows; anything but a file has none.
+ * @param {string} path - Artifact path.
+ * @returns {Promise<{ size: number, mtimeMs: number } | undefined>} Facts.
+ */
+async function statFacts(path) {
+  try {
+    const info = await stat(path)
+    return info.isFile() ? { size: info.size, mtimeMs: info.mtimeMs } : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Shape version of the on-disk title cache; a mismatch discards it. */
+const TITLE_CACHE_VERSION = 1
+
+/** Bound on remembered titles; the least recently folded entries go first. */
+const TITLE_CACHE_MAX = 4_000
+
+/** Loaded title cache and the file it came from. */
+let titleCacheState
+let titleCacheStatePath
+
+/** Serializes cache writes so concurrent list requests cannot tear the file. */
+let titleCacheWrite = Promise.resolve()
+
+/**
+ * Titles remembered from earlier views, keyed by session id. Folding a title
+ * reads a whole session log, so an unchanged archived session must not pay for
+ * it on every open of the archive center.
+ * @returns {Promise<Map<string, object>>} Cache; empty when none can be read.
+ */
+async function loadTitleCache() {
+  const path = titleCachePath()
+  if (titleCacheState !== undefined && titleCacheStatePath === path) return titleCacheState
+  const cache = new Map()
+  try {
+    const parsed = JSON.parse(await readFile(path, 'utf8'))
+    if (parsed?.version === TITLE_CACHE_VERSION && parsed.titles !== null && typeof parsed.titles === 'object') {
+      for (const [sessionId, entry] of Object.entries(parsed.titles)) {
+        if (isTitleCacheEntry(entry)) cache.set(sessionId, entry)
+      }
+    }
+  } catch { /* no cache yet, or an unreadable one: start empty */ }
+  titleCacheState = cache
+  titleCacheStatePath = path
+  return cache
+}
+
+/**
+ * Persist the title cache after a fold changed it.
+ * @param {import('@deepseek-ai/cordis').Context} ctx - Host context.
+ * @param {Map<string, object>} cache - Title cache.
+ * @returns {Promise<void>} Resolves once the write is queued and settled.
+ */
+async function saveTitleCache(ctx, cache) {
+  const path = titleCachePath()
+  const document = JSON.stringify({ version: TITLE_CACHE_VERSION, titles: Object.fromEntries(cache) })
+  titleCacheWrite = titleCacheWrite.then(async () => {
+    try {
+      await mkdir(dirname(path), { recursive: true })
+      const temp = `${path}.${process.pid}.tmp`
+      await writeFile(temp, document)
+      await rename(temp, path)
+    } catch (error) {
+      // The cache is a pure accelerator; a failed write must not fail the view.
+      ctx.logger?.warn?.('dk-dsh-archive-manager: title cache write failed: %o', error)
+    }
+  })
+  return titleCacheWrite
+}
+
+/**
+ * Whether one cached title still describes the artifact it was folded from.
+ * @param {object} cached - Cache entry.
+ * @param {unknown} path - Current artifact path.
+ * @param {{ sizeBytes: number | null, lastActivityAt: number | null }} size - Current facts.
+ * @returns {boolean} True when the entry is still valid.
+ */
+function matchesArtifact(cached, path, size) {
+  return cached.path === path
+    && cached.size === size?.sizeBytes
+    && cached.mtimeMs === size?.lastActivityAt
+}
+
+/**
+ * Remember one folded title under its artifact identity.
+ * @param {Map<string, object>} cache - Title cache.
+ * @param {string} sessionId - Session id.
+ * @param {unknown} path - Artifact path the title was folded from.
+ * @param {{ sizeBytes: number | null, lastActivityAt: number | null }} size - Facts.
+ * @param {string | null} title - Folded title.
+ * @returns {boolean} Whether the cache changed.
+ */
+function rememberTitle(cache, sessionId, path, size, title) {
+  // A title that could not be folded (a transient read failure) is not cached,
+  // so the next view retries it instead of showing the failure forever.
+  if (typeof title !== 'string') return false
+  if (typeof path !== 'string' || path.length === 0) return false
+  if (!Number.isFinite(size?.sizeBytes) || !Number.isFinite(size?.lastActivityAt)) return false
+  const entry = {
+    path,
+    size: size.sizeBytes,
+    mtimeMs: size.lastActivityAt,
+    title,
+    updatedAt: Date.now(),
+  }
+  const prior = cache.get(sessionId)
+  cache.set(sessionId, entry)
+  return prior === undefined
+    || prior.path !== entry.path
+    || prior.size !== entry.size
+    || prior.mtimeMs !== entry.mtimeMs
+    || prior.title !== entry.title
+}
+
+/**
+ * Drop the least recently folded titles past the cache bound.
+ * @param {Map<string, object>} cache - Title cache.
+ * @returns {void}
+ */
+function pruneTitles(cache) {
+  if (cache.size <= TITLE_CACHE_MAX) return
+  const ordered = [...cache.entries()].sort((a, b) => (a[1].updatedAt ?? 0) - (b[1].updatedAt ?? 0))
+  for (let index = 0; index < ordered.length - TITLE_CACHE_MAX; index += 1) cache.delete(ordered[index][0])
+}
+
+/**
+ * Readable shape of one stored title.
+ * @param {unknown} entry - Stored entry.
+ * @returns {boolean} True when the entry can be used.
+ */
+function isTitleCacheEntry(entry) {
+  return entry !== null && typeof entry === 'object'
+    && typeof entry.path === 'string' && entry.path.length > 0
+    && Number.isFinite(entry.size)
+    && Number.isFinite(entry.mtimeMs)
+    && (entry.title === null || typeof entry.title === 'string')
+}
+
+/**
+ * Location of the title cache: beside the plugin's JSON fallback store.
+ * @returns {string} Absolute path.
+ */
+function titleCachePath() {
+  const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
+  return join(home, 'archive-manager', 'titles.json')
 }
 
 /**
