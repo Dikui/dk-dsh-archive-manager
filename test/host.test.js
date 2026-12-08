@@ -539,6 +539,19 @@ test('unarchive removes one id without touching metadata', async () => {
   assert.equal(archived.has(SESSION_ID), false)
 })
 
+test('the next list after unarchive no longer returns the restored session', async () => {
+  await withHome(async () => {
+    const { routes } = makeHarness()
+    const restored = await post(routes, 'unarchive', { sessionId: SESSION_ID })
+    assert.equal(restored.status, 200)
+
+    const listed = await post(routes, 'list', {})
+    const body = await listed.json()
+    assert.deepEqual(body.items.map(item => item.sessionId), [GHOST_ID])
+    assert.equal(body.summary.count, 1)
+  })
+})
+
 test('unarchive-many settles each id and reports partial failures', async () => {
   const { routes, archived } = makeHarness()
   const response = await post(routes, 'unarchive-many', { sessionIds: [SESSION_ID, GHOST_ID] })
@@ -548,6 +561,19 @@ test('unarchive-many settles each id and reports partial failures', async () => 
   assert.deepEqual(body.failed, [])
   assert.equal(archived.size, 0)
   assert.deepEqual(body.archivedSessionIds, [])
+})
+
+test('the next list after unarchive-many is empty', async () => {
+  await withHome(async () => {
+    const { routes } = makeHarness()
+    const restored = await post(routes, 'unarchive-many', { sessionIds: [SESSION_ID, GHOST_ID] })
+    assert.equal(restored.status, 200)
+
+    const listed = await post(routes, 'list', {})
+    const body = await listed.json()
+    assert.deepEqual(body.items, [])
+    assert.equal(body.summary.count, 0)
+  })
 })
 
 test('rejects cross-origin, wrong content type, and oversized batches', async () => {

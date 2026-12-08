@@ -626,6 +626,78 @@ window.__ModuleLoader__.load({
       return filtered
     }
 
+    /**
+     * Aggregate capacity and coverage for the list header. Mirrors
+     * src/model.js summarizeList because the Client bundle has no imports.
+     */
+    function summarizeItems(items) {
+      let totalSize = 0
+      let knownSizeCount = 0
+      let unknownSizeCount = 0
+      let unknownArchivedAtCount = 0
+      let earliestArchivedAt = null
+      let latestArchivedAt = null
+      for (const item of Array.isArray(items) ? items : []) {
+        if (Number.isFinite(item?.sizeBytes)) {
+          totalSize += item.sizeBytes
+          knownSizeCount += 1
+        } else {
+          unknownSizeCount += 1
+        }
+        if (Number.isFinite(item?.archivedAt)) {
+          earliestArchivedAt = earliestArchivedAt === null ? item.archivedAt : Math.min(earliestArchivedAt, item.archivedAt)
+          latestArchivedAt = latestArchivedAt === null ? item.archivedAt : Math.max(latestArchivedAt, item.archivedAt)
+        } else {
+          unknownArchivedAtCount += 1
+        }
+      }
+      return {
+        count: Array.isArray(items) ? items.length : 0,
+        totalSize,
+        knownSizeCount,
+        unknownSizeCount,
+        unknownArchivedAtCount,
+        earliestArchivedAt,
+        latestArchivedAt,
+      }
+    }
+
+    /**
+     * Remove just-restored ids from the archive list and recompute its summary.
+     * Returns null when no row changed, so callers can skip a redundant write.
+     * @param {object[]} items - Archive rows currently shown.
+     * @param {string[]} restored - Ids the Host reported as restored.
+     * @returns {{ items: object[], summary: object } | null} Reconciled list.
+     */
+    function reconcileRestoredItems(items, restored) {
+      const ids = new Set(Array.isArray(restored) ? restored : [])
+      const source = Array.isArray(items) ? items : []
+      if (ids.size === 0) return null
+      const next = source.filter(item => !ids.has(item.sessionId))
+      if (next.length === source.length) return null
+      return { items: next, summary: summarizeItems(next) }
+    }
+
+    /**
+     * Mark restored batch candidates as open again; the batch workbench lists
+     * open and archived rows together. Returns null when none changed.
+     * @param {object[] | null} items - Batch candidates currently loaded.
+     * @param {string[]} restored - Ids the Host reported as restored.
+     * @returns {object[] | null} Reconciled candidates.
+     */
+    function reconcileRestoredBatch(items, restored) {
+      const ids = new Set(Array.isArray(restored) ? restored : [])
+      const source = Array.isArray(items) ? items : []
+      if (ids.size === 0) return null
+      let changed = false
+      const next = source.map(item => {
+        if (!ids.has(item.sessionId) || item.archived !== true) return item
+        changed = true
+        return { ...item, archived: false }
+      })
+      return changed ? next : null
+    }
+
     /** Local batch-workspace filter; the server already applied time/state. */
     function filterBatchItems(items, options) {
       const query = String(options.query ?? '').trim().toLocaleLowerCase()
@@ -662,6 +734,7 @@ window.__ModuleLoader__.load({
      */
     function ArchivePanel({ tr }) {
       const [items, setItems] = useState([])
+      const itemsRef = useRef([])
       const [summary, setSummary] = useState(null)
       const [loading, setLoading] = useState(true)
       const [loadError, setLoadError] = useState(null)
@@ -766,6 +839,10 @@ window.__ModuleLoader__.load({
       }, [reloadKey, post])
 
       useEffect(() => {
+        itemsRef.current = items
+      }, [items])
+
+      useEffect(() => {
         setSelected(previous => {
           const live = new Set(items.map(item => item.sessionId))
           const next = new Set([...previous].filter(id => live.has(id)))
@@ -864,6 +941,17 @@ window.__ModuleLoader__.load({
       }, [batchItems])
 
       const reload = () => setReloadKey(key => key + 1)
+
+      // A successful restore leaves the archive list immediately; the reload
+      // that follows reconciles counts, sizes, and concurrent changes with the
+      // Host instead of waiting for the next list round-trip.
+      const dropRestored = (restored) => {
+        const reconciled = reconcileRestoredItems(itemsRef.current, restored)
+        if (!reconciled) return
+        itemsRef.current = reconciled.items
+        setItems(reconciled.items)
+        setSummary(reconciled.summary)
+      }
 
       const toggleAllIn = (setter, visible, allSelected) => {
         setter(previous => {
@@ -966,6 +1054,7 @@ window.__ModuleLoader__.load({
           const data = await post('unarchive', { sessionId: item.sessionId })
           if (data.ok === false) throw new Error(reasonText(data.reason))
           setNotice([tr('restoreOpenHint'), ...scheduleResumeParts(data)].join(' · '))
+          dropRestored(data.restored)
           setPreview(null)
           reload()
         } catch (error) {
@@ -987,6 +1076,7 @@ window.__ModuleLoader__.load({
           }
           setSelected(new Set())
           setPreview(null)
+          dropRestored(data.restored)
           reload()
         } catch (error) {
           setNotice(error.message || tr('restoreFailed'))
@@ -1187,6 +1277,9 @@ window.__ModuleLoader__.load({
           if (resumedTasks.length > 0) parts.push(`${tr('batchSchedulesResumed')} ${resumedTasks.length}`)
           if (resumeFailures.length > 0) parts.push(tr('batchSchedulesResumeFailed'))
           setNotice(parts.join(' · '))
+          const flipped = reconcileRestoredBatch(batchItems, restored)
+          if (flipped) setBatchItems(flipped)
+          dropRestored(restored)
           reloadBatch()
           reload()
         } catch (error) {
@@ -1902,7 +1995,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    return {
+    const plugin = {
       name: NS,
       inject: ['locale', 'slots'],
       apply(ctx) {
@@ -1958,5 +2051,12 @@ window.__ModuleLoader__.load({
         }, ArchiveIcon)), 'dk-dsh-archive-manager: sidebar entry')
       },
     }
+
+    // Pure view helpers are exposed to Node tests without a DSH runtime.
+    // Non-enumerable so the plugin shape the loader reads is unchanged.
+    Object.defineProperty(plugin, '__test', {
+      value: { summarizeItems, reconcileRestoredItems, reconcileRestoredBatch },
+    })
+    return plugin
   },
 })
