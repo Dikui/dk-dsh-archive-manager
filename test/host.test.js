@@ -32,7 +32,7 @@ function snapshot(id) {
   }
 }
 
-function makeHarness({ getter = true, tools = false, config, listHeaders = false, noLocate = false, snapshots = [snapshot(SESSION_ID)], schedule, delay = {} } = {}) {
+function makeHarness({ getter = true, tools = false, config, listHeaders = false, noLocate = false, snapshots = [snapshot(SESSION_ID)], schedule, delay = {}, workspaces: workspaceFixture, mainDirectories } = {}) {
   const routes = new Map()
   const listeners = new Map()
   const archived = new Set([SESSION_ID, GHOST_ID])
@@ -55,12 +55,12 @@ function makeHarness({ getter = true, tools = false, config, listHeaders = false
     },
   }
 
-  const workspace = {
+  const workspaces = workspaceFixture ?? [{
     id: 'workspace-1',
     title: 'archive-workspace',
     path: '/tmp/archive-workspace',
     sessionIds: [SESSION_ID],
-  }
+  }]
 
   // Persistence double: `locate` is the synchronous path computation the real
   // JSONL backend exposes, so a route can describe a log without `list()`.
@@ -110,8 +110,18 @@ function makeHarness({ getter = true, tools = false, config, listHeaders = false
     },
     workspaceRegistry: {
       list() {
-        return [workspace]
+        return workspaces
       },
+      ...(mainDirectories === undefined ? {} : {
+        environments: {
+          mainDirectory(id) {
+            if (mainDirectories !== null && Object.hasOwn(mainDirectories, id)) return mainDirectories[id]
+            const error = new Error(`unknown environment: ${id}`)
+            error.name = 'EnvironmentUnknownError'
+            throw error
+          },
+        },
+      }),
       async archiveSession(id, options) {
         archiveCalls.push({ id, options })
         events.push({ kind: 'archive-attempt', id })
@@ -364,6 +374,107 @@ test('list joins archive set, title, size, workspace, and metadata', async () =>
     // Both located paths miss (they are not on disk), so each archived id asks
     // the backend once: the located path is not authoritative for old files.
     assert.equal(calls.stat, 2)
+  })
+})
+
+test('workspace lookup prefers explicit membership in 0.4 environment workspaces', async () => {
+  await withHome(async () => {
+    const workspaces = [
+      {
+        id: 'workspace-alpha',
+        title: 'Alpha',
+        defaultEnvironmentId: 'env-alpha',
+        sessionIds: [],
+      },
+      {
+        id: 'workspace-beta',
+        title: 'Beta',
+        defaultEnvironmentId: 'env-beta',
+        sessionIds: [SESSION_ID],
+      },
+    ]
+    // Both environments point at the same main directory. Explicit workspace
+    // membership must still identify Beta instead of guessing by directory.
+    const mainDirectories = {
+      'env-alpha': '/tmp/archive-workspace',
+      'env-beta': '/tmp/archive-workspace',
+    }
+    const { routes, registeredTools } = makeHarness({
+      tools: true,
+      config: { tools: true },
+      workspaces,
+      mainDirectories,
+    })
+
+    const list = await (await post(routes, 'list', {})).json()
+    const listItem = list.items.find(item => item.sessionId === SESSION_ID)
+    assert.equal(listItem.workspaceId, 'workspace-beta')
+    assert.equal(listItem.workspaceTitle, 'Beta')
+
+    const preview = await (await post(routes, 'preview', { sessionId: SESSION_ID })).json()
+    assert.equal(preview.preview.workspaceId, 'workspace-beta')
+    assert.equal(preview.preview.workspaceTitle, 'Beta')
+
+    const candidates = await (await post(routes, 'candidates', {})).json()
+    const archived = candidates.items.find(item => item.sessionId === SESSION_ID)
+    assert.equal(archived.workspaceTitle, 'Beta')
+
+    const toolList = await registeredTools.get('archive_list').execute({})
+    assert.equal(toolList.items.find(item => item.sessionId === SESSION_ID).workspace, 'Beta')
+  })
+})
+
+test('workspace lookup does not attribute a lone 0.4 environment workspace by its directory', async () => {
+  await withHome(async () => {
+    const workspaces = [
+      {
+        id: 'workspace-alpha',
+        title: 'Alpha',
+        defaultEnvironmentId: 'env-alpha',
+        sessionIds: [],
+      },
+    ]
+    const mainDirectories = {
+      'env-alpha': '/tmp/archive-workspace',
+    }
+    const { routes, registeredTools } = makeHarness({
+      tools: true,
+      config: { tools: true },
+      workspaces,
+      mainDirectories,
+    })
+
+    const list = await (await post(routes, 'list', {})).json()
+    const listItem = list.items.find(item => item.sessionId === SESSION_ID)
+    assert.equal(listItem.workspaceId, null)
+    assert.equal(listItem.workspaceTitle, 'archive-workspace')
+
+    const preview = await (await post(routes, 'preview', { sessionId: SESSION_ID })).json()
+    assert.equal(preview.preview.workspaceId, null)
+    assert.equal(preview.preview.workspaceTitle, 'archive-workspace')
+
+    const candidates = await (await post(routes, 'candidates', {})).json()
+    const archived = candidates.items.find(item => item.sessionId === SESSION_ID)
+    assert.equal(archived.workspaceTitle, 'archive-workspace')
+
+    const toolList = await registeredTools.get('archive_list').execute({})
+    assert.equal(toolList.items.find(item => item.sessionId === SESSION_ID).workspace, null)
+  })
+})
+
+test('workspace lookup keeps legacy 0.3 cwd fallback for path-only workspaces', async () => {
+  await withHome(async () => {
+    const workspaces = [{
+      id: 'workspace-legacy',
+      title: 'Legacy',
+      path: '/tmp/archive-workspace',
+      sessionIds: [],
+    }]
+    const { routes } = makeHarness({ workspaces })
+    const list = await (await post(routes, 'list', {})).json()
+    const item = list.items.find(entry => entry.sessionId === SESSION_ID)
+    assert.equal(item.workspaceId, 'workspace-legacy')
+    assert.equal(item.workspaceTitle, 'Legacy')
   })
 })
 
@@ -899,6 +1010,46 @@ test('archive-many pauses tasks bound to a stopped session and restore resumes t
       { kind: 'schedule-edit', id: 'task-1', active: true },
     ])
     assert.equal(schedule.rows.get('task-1').status, 'active')
+  })
+})
+
+test('a refused unarchive keeps the session archived and paused tasks paused', async () => {
+  await withHome(async () => {
+    const schedule = makeSchedule([{
+      id: 'task-refused',
+      title: 'Wait for a clean restore',
+      status: 'active',
+      target: { kind: 'session', sessionId: ACTIVE_ID },
+    }])
+    const { routes, ctx, archived, events } = makeHarness({ schedule })
+    const confirmed = await (await post(routes, 'archive-many', {
+      sessionIds: [ACTIVE_ID],
+      stopActivity: true,
+      confirmStop: true,
+    })).json()
+    assert.deepEqual(confirmed.archived, [ACTIVE_ID])
+    assert.equal(schedule.rows.get('task-refused').status, 'paused')
+    events.length = 0
+
+    // DSH 0.4 runs workspace/session-unarchiving before dropping the archive
+    // entry. If a provider refuses, the session stays archived and schedules
+    // must not be resumed against a still-archived target.
+    ctx.workspaceRegistry.unarchiveSession = async (id) => {
+      events.push({ kind: 'unarchive-refused', id })
+      const error = new Error('follow-up work could not be cancelled')
+      error.name = 'WorkspaceUnarchivingError'
+      throw error
+    }
+    const response = await post(routes, 'unarchive', { sessionId: ACTIVE_ID })
+    assert.equal(response.status, 409)
+    const body = await response.json()
+    assert.equal(body.ok, false)
+    assert.equal(body.reason, 'unarchive-failed')
+    assert.deepEqual(body.failed, [{ sessionId: ACTIVE_ID, reason: 'unarchive-failed' }])
+    assert.equal(archived.has(ACTIVE_ID), true)
+    assert.equal(schedule.rows.get('task-refused').status, 'paused')
+    assert.deepEqual(events, [{ kind: 'unarchive-refused', id: ACTIVE_ID }])
+    assert.equal(events.length, 1, 'no resume edit may follow the refusal')
   })
 })
 

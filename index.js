@@ -1420,7 +1420,11 @@ function titleOf(results, sessionId) {
 }
 
 /**
- * Build a lookup that prefers explicit workspace membership, then exact cwd.
+ * Build a lookup that prefers explicit workspace membership. DSH 0.4
+ * environment workspaces (those with `defaultEnvironmentId`) have no path,
+ * and sharing a directory does not prove membership, so only sessionIds can
+ * attribute them. Legacy 0.3 path-only workspaces still fall back to exact
+ * cwd, with duplicate paths treated as ambiguous.
  * @param {readonly object[]} workspaces - Registry workspaces.
  * @param {Map<string, object>} records - Session records by id.
  * @returns {(sessionId: string, cwd?: string) => object | undefined} Lookup.
@@ -1428,9 +1432,15 @@ function titleOf(results, sessionId) {
 function makeWorkspaceLookup(workspaces, records) {
   const bySession = new Map()
   const byPath = new Map()
+  const ambiguous = new Set()
   for (const workspace of Array.isArray(workspaces) ? workspaces : []) {
     if (workspace === null || typeof workspace !== 'object') continue
-    if (typeof workspace.path === 'string') byPath.set(workspace.path.replace(/\/+$/, '') || '/', workspace)
+    if (typeof workspace.defaultEnvironmentId !== 'string' && typeof workspace.path === 'string') {
+      const key = workspace.path.replace(/\/+$/, '') || '/'
+      const previous = byPath.get(key)
+      if (previous !== undefined && previous !== workspace) ambiguous.add(key)
+      else if (!ambiguous.has(key)) byPath.set(key, workspace)
+    }
     if (Array.isArray(workspace.sessionIds)) {
       for (const sessionId of workspace.sessionIds) bySession.set(String(sessionId), workspace)
     }
@@ -1441,7 +1451,8 @@ function makeWorkspaceLookup(workspaces, records) {
     const known = records.get(sessionId)
     const path = typeof cwd === 'string' ? cwd : known?.header?.cwd
     if (typeof path !== 'string') return undefined
-    return byPath.get(path.replace(/\/+$/, '') || '/')
+    const key = path.replace(/\/+$/, '') || '/'
+    return ambiguous.has(key) ? undefined : byPath.get(key)
   }
 }
 
