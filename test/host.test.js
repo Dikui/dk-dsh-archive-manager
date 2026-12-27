@@ -478,6 +478,25 @@ test('workspace lookup keeps legacy 0.3 cwd fallback for path-only workspaces', 
   })
 })
 
+test('workspace lookup distinguishes an empty path from the filesystem root', async () => {
+  await withHome(async () => {
+    const empty = { id: 'empty', path: '', sessionIds: [] }
+    const root = { id: 'root', path: '/', sessionIds: [] }
+    async function listWorkspaceId(workspaces, cwd) {
+      const { routes, ctx } = makeHarness({ workspaces })
+      ctx.sessionQuery.listSessions = () => [{
+        header: header(SESSION_ID, { cwd }), live: false, persisted: true, formatStatus: 'ok',
+      }]
+      const body = await (await post(routes, 'list', {})).json()
+      return body.items.find(item => item.sessionId === SESSION_ID).workspaceId
+    }
+
+    assert.equal(await listWorkspaceId([empty], '/'), null)
+    assert.equal(await listWorkspaceId([root], ''), null)
+    assert.equal(await listWorkspaceId([empty, root], '/'), 'root')
+  })
+})
+
 test('list reuses a cached title while the log is unchanged', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dkam-title-cache-'))
   try {

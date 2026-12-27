@@ -1424,7 +1424,9 @@ function titleOf(results, sessionId) {
  * environment workspaces (those with `defaultEnvironmentId`) have no path,
  * and sharing a directory does not prove membership, so only sessionIds can
  * attribute them. Legacy 0.3 path-only workspaces still fall back to exact
- * cwd, with duplicate paths treated as ambiguous.
+ * cwd, with duplicate paths treated as ambiguous. Empty workspace paths and
+ * empty session cwds never enter the path index or fallback: normalizing them
+ * to "/" used to make an unfinished workspace look like the real root.
  * @param {readonly object[]} workspaces - Registry workspaces.
  * @param {Map<string, object>} records - Session records by id.
  * @returns {(sessionId: string, cwd?: string) => object | undefined} Lookup.
@@ -1435,7 +1437,8 @@ function makeWorkspaceLookup(workspaces, records) {
   const ambiguous = new Set()
   for (const workspace of Array.isArray(workspaces) ? workspaces : []) {
     if (workspace === null || typeof workspace !== 'object') continue
-    if (typeof workspace.defaultEnvironmentId !== 'string' && typeof workspace.path === 'string') {
+    if (typeof workspace.defaultEnvironmentId !== 'string'
+      && typeof workspace.path === 'string' && workspace.path.length > 0) {
       const key = workspace.path.replace(/\/+$/, '') || '/'
       const previous = byPath.get(key)
       if (previous !== undefined && previous !== workspace) ambiguous.add(key)
@@ -1450,7 +1453,7 @@ function makeWorkspaceLookup(workspaces, records) {
     if (byId !== undefined) return byId
     const known = records.get(sessionId)
     const path = typeof cwd === 'string' ? cwd : known?.header?.cwd
-    if (typeof path !== 'string') return undefined
+    if (typeof path !== 'string' || path.length === 0) return undefined
     const key = path.replace(/\/+$/, '') || '/'
     return ambiguous.has(key) ? undefined : byPath.get(key)
   }
